@@ -167,8 +167,13 @@ def create_track_mesh(track_points, thickness, buffer_resolution=16, add_height=
     if isinstance(footprint, MultiPolygon):
         footprint = unary_union(footprint)
 
-    # 3) Точки контура (Shapely даёт CCW для exterior)
+    # 3) Точки контура: внешний контур + все внутренние контуры (дыры).
+    # Точки interiors обязательны для Delaunay — без них триангуляция не имеет
+    # вершин на границах дыр, и стены вокруг дыр не строятся (дыры остаются
+    # открытыми). Критично для замкнутых треков, образующих петли с дырами.
     boundary_coords = np.array(footprint.exterior.coords[:-1])  # без повторной точки
+    hole_coords_list = [np.array(ring.coords[:-1]) for ring in footprint.interiors]
+    all_boundary = np.vstack([boundary_coords] + hole_coords_list) if hole_coords_list else boundary_coords
     boundary_n      = len(boundary_coords)
 
     # 4) Внутренняя сетка для более качественной триангуляции верхней поверхности
@@ -181,9 +186,9 @@ def create_track_mesh(track_points, thickness, buffer_resolution=16, add_height=
                 interior_pts.append([gx, gy])
 
     if interior_pts:
-        all_xy = np.vstack([boundary_coords, np.array(interior_pts)])
+        all_xy = np.vstack([all_boundary, np.array(interior_pts)])
     else:
-        all_xy = boundary_coords.copy()
+        all_xy = all_boundary.copy()
 
     total_n = len(all_xy)
 
@@ -222,11 +227,19 @@ def create_track_mesh(track_points, thickness, buffer_resolution=16, add_height=
     for s in valid_simplices:
         faces.append([total_n + s[0], total_n + s[1], total_n + s[2]])
 
-    # Боковые стены по контуру (CCW контур → нормаль наружу)
-    for i in range(boundary_n):
-        j = (i + 1) % boundary_n
-        A = i;           B = j
-        C = total_n + i; D = total_n + j
+    # Боковые стены по граничным рёбрам триангуляции (count == 1).
+    # Это внешний контур И контуры внутренних дыр — стены строятся вокруг
+    # всех них. Внутренние рёбра (count == 2) стен не дают.
+    from collections import Counter as _EdgeCounter
+    edge_count = _EdgeCounter()
+    for s in valid_simplices:
+        for i in range(3):
+            edge_count[tuple(sorted([s[i], s[(i + 1) % 3]]))] += 1
+    boundary_edges = [e for e, c in edge_count.items() if c == 1]
+
+    for v1, v2 in boundary_edges:
+        A = v1;           B = v2
+        C = total_n + v1; D = total_n + v2
         faces.append([A, B, C])
         faces.append([B, D, C])
 
@@ -277,8 +290,14 @@ def create_unified_mesh(wpt_points, track_points, wpt_radius, track_thickness, b
     if isinstance(unified_footprint, MultiPolygon):
         unified_footprint = unary_union(unified_footprint)
     
-    # 4) Точки контура
+    # 4) Точки контура: внешний контур + все внутренние контуры (дыры).
+    # Точки внутренних контуров (interiors) ОБЯЗАТЕЛЬНО нужны для Delaunay —
+    # без них триангуляция не имеет вершин на границах дыр, и боковые стены
+    # вокруг дыр строятся по ступенчатому краю сетки, а не по гладкому контуру
+    # (особенно важно для замкнутых треков, образующих петли с дырами внутри).
     boundary_coords = np.array(unified_footprint.exterior.coords[:-1])
+    hole_coords_list = [np.array(ring.coords[:-1]) for ring in unified_footprint.interiors]
+    all_boundary = np.vstack([boundary_coords] + hole_coords_list) if hole_coords_list else boundary_coords
     boundary_n = len(boundary_coords)
     
     # 5) Внутренняя сетка
@@ -293,9 +312,9 @@ def create_unified_mesh(wpt_points, track_points, wpt_radius, track_thickness, b
                 interior_pts.append([gx, gy])
     
     if interior_pts:
-        all_xy = np.vstack([boundary_coords, np.array(interior_pts)])
+        all_xy = np.vstack([all_boundary, np.array(interior_pts)])
     else:
-        all_xy = boundary_coords.copy()
+        all_xy = all_boundary.copy()
     
     total_n = len(all_xy)
     
@@ -393,21 +412,25 @@ def generate_route_stl(gpx_file, output_file, wpt_radius, track_thickness, overl
             for face in unified_faces:
                 all_faces.append([num_vertices + face[0], num_vertices + face[2], num_vertices + face[1]])
             
-            # Боковые стены (соединяем соответствующие точки верхней и нижней поверхностей)
-            # Для этого используем грани, которые находятся на границе полигона
-            # Простой подход: создаём стены для всех рёбер, но это может создать дубликаты
-            # Лучший подход: использовать только грани на границе
-            
-            # Для упрощения создадим стены для всех рёбер (может создать внутренние стены, но это нормально)
-            edge_set = set()
+            # Боковые стены строятся только по граничным рёбрам триангуляции —
+            # тем, которые принадлежат ровно одному треугольнику. Это внешний
+            # контур полигона и контуры внутренних дыр (interiors). Внутренние
+            # рёбра (общие для двух треугольников) НЕ должны давать стены,
+            # иначе внутри объёмного меша появляются ложные перегородки
+            # (non-manifold), что особенно заметно для замкнутых треков,
+            # образующих петли с дырами внутри.
+            from collections import Counter as _EdgeCounter
+            edge_count = _EdgeCounter()
             for face in unified_faces:
                 for i in range(3):
                     v1, v2 = face[i], face[(i + 1) % 3]
-                    edge = tuple(sorted([v1, v2]))
-                    edge_set.add(edge)
-            
-            # Создаём боковые стены для каждого ребра
-            for v1, v2 in edge_set:
+                    edge_count[tuple(sorted([v1, v2]))] += 1
+
+            # Граничные рёбра (count == 1) — настоящий контур (внешний + дыры)
+            boundary_edges = [e for e, c in edge_count.items() if c == 1]
+
+            # Создаём боковые стены только для граничных рёбер
+            for v1, v2 in boundary_edges:
                 # Верхнее ребро
                 A = v1
                 B = v2

@@ -3,7 +3,8 @@
 Скрипт для генерации гексагона.
 
 Режимы работы:
-  1. --track <gpx_file>  — рассчитать гексагон по GPX треку (охватывает все точки)
+  1. --track <gpx_file> [<gpx_file> ...]  — рассчитать гексагон по одному или
+     нескольким GPX трекам (охватывает все точки из всех файлов)
   2. --center-radius <lat> <lon> <radius_meters> — гексагон по центру и радиусу
 
 Общие параметры:
@@ -89,30 +90,85 @@ def get_gpx_points(gpx_file):
     return points
 
 
-def get_gpx_bounds(gpx_file):
+def get_gpx_bounds(gpx_files):
     """
-    Находит границы (min/max) всех точек GPX файла.
+    Находит границы (min/max) всех точек из одного или нескольких GPX файлов.
 
     Args:
-        gpx_file: Путь к GPX файлу
+        gpx_files: Путь к GPX файлу или список путей
 
     Returns:
         Словарь с границами: min_lat, max_lat, min_lon, max_lon
     """
-    points = get_gpx_points(gpx_file)
-    if not points:
-        print("Ошибка: В GPX файле не найдены точки трека (trkpt)")
+    if isinstance(gpx_files, (str, os.PathLike)):
+        gpx_files = [gpx_files]
+
+    all_lats = []
+    all_lons = []
+
+    for gpx_file in gpx_files:
+        points = get_gpx_points(gpx_file)
+        if not points:
+            print(f"Предупреждение: В GPX файле '{gpx_file}' не найдены точки трека (trkpt)")
+            continue
+
+        all_lats.extend(p[0] for p in points)
+        all_lons.extend(p[1] for p in points)
+
+    if not all_lats:
+        print("Ошибка: Ни в одном из GPX файлов не найдены точки трека (trkpt)")
         return None
 
-    lats = [p[0] for p in points]
-    lons = [p[1] for p in points]
-
     return {
-        'min_lat': min(lats),
-        'max_lat': max(lats),
-        'min_lon': min(lons),
-        'max_lon': max(lons)
+        'min_lat': min(all_lats),
+        'max_lat': max(all_lats),
+        'min_lon': min(all_lons),
+        'max_lon': max(all_lons)
     }
+
+
+def find_gpx_center_multi(gpx_files):
+    """
+    Находит центр всех точек из одного или нескольких GPX файлов.
+    Вычисляет среднее арифметическое всех координат широты и долготы.
+
+    Args:
+        gpx_files: Путь к GPX файлу или список путей
+
+    Returns:
+        Кортеж (lat, lon) с координатами центра или None
+    """
+    if isinstance(gpx_files, (str, os.PathLike)):
+        gpx_files = [gpx_files]
+
+    lat_sum = 0.0
+    lon_sum = 0.0
+    count = 0
+
+    for gpx_file in gpx_files:
+        points = get_gpx_points(gpx_file)
+        if not points:
+            print(f"Предупреждение: В GPX файле '{gpx_file}' не найдены точки трека (trkpt)")
+            continue
+
+        for lat, lon in points:
+            lat_sum += lat
+            lon_sum += lon
+            count += 1
+
+    if count == 0:
+        print("Ошибка: Ни в одном из GPX файлов не найдены точки трека (trkpt)")
+        return None
+
+    center_lat = lat_sum / count
+    center_lon = lon_sum / count
+
+    print(f"Всего точек (из {len(gpx_files)} файл(ов)): {count}")
+    print(f"Центр треков:")
+    print(f"  Широта (lat): {center_lat:.6f}")
+    print(f"  Долгота (lon): {center_lon:.6f}")
+
+    return center_lat, center_lon
 
 
 def calculate_hexagon_radius(center_lat, center_lon, bounds):
@@ -235,13 +291,13 @@ def save_geojson(geojson, output_file):
     print(f"Гексагон сохранен в файл: {output_file}")
 
 
-def plot_hexagon_with_track(vertices, gpx_file=None, center_lat=None, center_lon=None):
+def plot_hexagon_with_track(vertices, gpx_files=None, center_lat=None, center_lon=None):
     """
-    Строит график с треком и гексагоном для визуальной оценки.
+    Строит график с треком(ами) и гексагоном для визуальной оценки.
 
     Args:
         vertices: Список вершин гексагона [(lon, lat), ...]
-        gpx_file: Путь к GPX файлу (опционально, для отрисовки трека)
+        gpx_files: Путь к GPX файлу или список путей (опционально, для отрисовки трека)
         center_lat: Широта центра (опционально)
         center_lon: Долгота центра (опционально)
     """
@@ -261,17 +317,28 @@ def plot_hexagon_with_track(vertices, gpx_file=None, center_lat=None, center_lon
         ax.annotate(str(i + 1), (lon, lat), textcoords="offset points",
                     xytext=(5, 5), fontsize=8, color='blue')
 
-    # Рисуем трек из GPX
-    if gpx_file:
-        points = get_gpx_points(gpx_file)
-        if points:
+    # Рисуем трек(и) из GPX
+    if gpx_files:
+        if isinstance(gpx_files, (str, os.PathLike)):
+            gpx_files = [gpx_files]
+
+        for idx, gpx_file in enumerate(gpx_files):
+            points = get_gpx_points(gpx_file)
+            if not points:
+                continue
+
             track_lats = [p[0] for p in points]
             track_lons = [p[1] for p in points]
-            ax.plot(track_lons, track_lats, 'r-', linewidth=1.5, alpha=0.8, label='Трек')
+            label = 'Трек' if len(gpx_files) == 1 else f'Трек {idx + 1}'
+            ax.plot(track_lons, track_lats, 'r-', linewidth=1.5, alpha=0.8, label=label)
             ax.scatter(track_lons[0], track_lats[0], color='green', s=40, marker='o',
-                       label='Старт', zorder=6)
+                       zorder=6)
             ax.scatter(track_lons[-1], track_lats[-1], color='red', s=40, marker='x',
-                       label='Финиш', zorder=6)
+                       zorder=6)
+
+        # Общие маркеры старта/финиша в легенде
+        ax.scatter([], [], color='green', s=40, marker='o', label='Старт', zorder=6)
+        ax.scatter([], [], color='red', s=40, marker='x', label='Финиш', zorder=6)
 
     # Рисуем центр
     if center_lat is not None and center_lon is not None:
@@ -291,38 +358,42 @@ def plot_hexagon_with_track(vertices, gpx_file=None, center_lat=None, center_lon
 
 def run_track_mode(args):
     """
-    Режим 1: расчёт гексагона по GPX треку.
+    Режим 1: расчёт гексагона по одному или нескольким GPX трекам.
     """
-    gpx_file = args.track
+    gpx_files = args.track
     output_file = args.output or "contour.geojson"
     rotation_deg = args.rotation
     scale = args.scale
 
-    # Проверяем существование GPX файла
-    if not os.path.exists(gpx_file):
-        print(f"Ошибка: Файл '{gpx_file}' не найден")
+    # Проверяем существование всех GPX файлов
+    missing = [f for f in gpx_files if not os.path.exists(f)]
+    if missing:
+        for f in missing:
+            print(f"Ошибка: Файл '{f}' не найден")
         sys.exit(1)
 
     print(f"Режим: track")
-    print(f"Обработка файла: {gpx_file}")
+    print(f"Обработка файлов ({len(gpx_files)}):")
+    for f in gpx_files:
+        print(f"  - {f}")
     print(f"Поворот: {rotation_deg}°")
     print(f"Масштаб: {scale}")
 
-    # Находим центр всех точек
-    center = find_gpx_center(gpx_file)
+    # Находим центр всех точек из всех файлов
+    center = find_gpx_center_multi(gpx_files)
     if not center:
-        print("Ошибка: Не удалось найти центр GPX трека")
+        print("Ошибка: Не удалось найти центр GPX треков")
         sys.exit(1)
 
     center_lat, center_lon = center
 
-    # Получаем границы всех точек
-    bounds = get_gpx_bounds(gpx_file)
+    # Получаем границы всех точек из всех файлов
+    bounds = get_gpx_bounds(gpx_files)
     if not bounds:
-        print("Ошибка: Не удалось получить границы GPX трека")
+        print("Ошибка: Не удалось получить границы GPX треков")
         sys.exit(1)
 
-    print(f"\nГраницы трека:")
+    print(f"\nГраницы треков:")
     print(f"  Широта: {bounds['min_lat']:.6f} - {bounds['max_lat']:.6f}")
     print(f"  Долгота: {bounds['min_lon']:.6f} - {bounds['max_lon']:.6f}")
 
@@ -348,7 +419,7 @@ def run_track_mode(args):
     if args.plot:
         plot_hexagon_with_track(
             vertices=vertices,
-            gpx_file=gpx_file,
+            gpx_files=gpx_files,
             center_lat=center_lat,
             center_lon=center_lon
         )
@@ -408,8 +479,9 @@ def main():
     mode_group.add_argument(
         "--track",
         type=str,
+        nargs='+',
         metavar="GPX_FILE",
-        help="Режим 1: путь к GPX файлу для расчёта гексагона по треку"
+        help="Режим 1: один или несколько GPX файлов для расчёта гексагона по треку(ам)"
     )
     mode_group.add_argument(
         "--center-radius",
