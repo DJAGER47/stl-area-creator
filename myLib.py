@@ -3,7 +3,6 @@
 Содержит общие функции для работы с высотами, геометрией и STL.
 """
 
-import copy
 import logging
 import math
 import time
@@ -18,7 +17,7 @@ from shapely.geometry import MultiPolygon, Point, Polygon, shape
 
 import srtm
 import copernicus
-from stl import mesh
+import mesh_utils
 
 # Константы
 SCALE = 0.001 #0.0003
@@ -138,7 +137,7 @@ def GetHeight(points, step, water=None):
 
 def filter_height_points(points, step_m, threshold=0.3):
     """
-    Оптимизированная фильтрация точек высот с использованием KD-Tree
+    Векторизованная фильтрация точек высот через KD-Tree.
     
     Параметры:
     - points: список точек [(x, y, z), ...]
@@ -149,59 +148,48 @@ def filter_height_points(points, step_m, threshold=0.3):
     - отфильтрованные точки
     - статистику фильтрации {'filtered_count': int, 'total_count': int}
     
-    Производительность: O(N log N)
+    Производительность: один векторизованный запрос tree.query для всех точек,
+    цикл остаётся только для вычисления медианы по малым массивам соседей.
     """
     if len(points) == 0:
         return [], {'filtered_count': 0, 'total_count': 0}
     
-    # Преобразуем в NumPy массив для быстрой обработки
     points_array = np.array(points, dtype=np.float64)
-    coords = points_array[:, :2]  # x, y координаты
-    heights = points_array[:, 2]   # высоты
+    coords = points_array[:, :2]
+    heights = points_array[:, 2]
     
-    # Строим KD-Tree для быстрого поиска соседей
     tree = cKDTree(coords)
+    search_radius = step_m * 1.5
+    
+    # Векторизованный запрос: ищем до 9 соседей для каждой точки
+    # (8 соседей + сама точка)
+    distances, indices = tree.query(coords, k=9, distance_upper_bound=search_radius)
     
     filtered_heights = heights.copy()
     filtered_count = 0
     
-    # Радиус поиска для 8 соседей (включая диагональных)
-    # step_m * 1.5 гарантирует захват всех 8 соседей
-    search_radius = step_m * 1.5
-    
-    # Векторизованная обработка всех точек
-    for i, (px, py, pz) in enumerate(points):
-        # Ищем соседей в радиусе
-        indices = tree.query_ball_point([px, py], search_radius)
+    n = len(points)
+    for i in range(n):
+        # Соседи для точки i (исключаем саму точку — distance==0)
+        neighbor_idx = indices[i]
+        # Отбираем валидные индексы (не inf) и не саму точку
+        valid = (distances[i] < np.inf) & (distances[i] > 0)
+        neighbor_indices = neighbor_idx[valid]
         
-        # Исключаем саму точку из списка соседей
-        neighbor_indices = [j for j in indices if j != i]
-        
-        # Пропускаем фильтрацию, если недостаточно соседей
         if len(neighbor_indices) < 3:
             continue
         
-        # Получаем высоты соседей
         neighbor_heights = heights[neighbor_indices]
-        
-        # Вычисляем медиану высот соседей
         median_height = np.median(neighbor_heights)
         
-        # Проверяем отклонение от медианы
         if median_height > 0:
-            deviation = abs(pz - median_height) / median_height
+            deviation = abs(heights[i] - median_height) / median_height
             if deviation > threshold:
-                # Заменяем на медиану
                 filtered_heights[i] = median_height
                 filtered_count += 1
     
-    # Формируем результат
     filtered_points = np.column_stack([coords, filtered_heights])
-    stats = {
-        'filtered_count': filtered_count,
-        'total_count': len(points)
-    }
-    
+    stats = {'filtered_count': filtered_count, 'total_count': len(points)}
     return filtered_points.tolist(), stats
 
 
@@ -246,7 +234,7 @@ def get_city_coordinates(obl_name):
 
 
 def make_city_stl(city_data, step):
-    """Создает STL модели для городов"""
+    """Создает STL модели для городов (через trimesh/mesh_utils)"""
     wgs2utm = Transformer.from_crs(WGS84, UTM, always_xy=True)
     utm2wgs = Transformer.from_crs(UTM, WGS84, always_xy=True)
 
@@ -266,12 +254,8 @@ def make_city_stl(city_data, step):
 
         tri = Delaunay(circle_bot[:, :2])
 
-        bot_mesh = mesh.Mesh(np.zeros(tri.simplices.shape[0], dtype=mesh.Mesh.dtype))
-        top_mesh = mesh.Mesh(np.zeros(tri.simplices.shape[0], dtype=mesh.Mesh.dtype))
-        for i, f in enumerate(tri.simplices):
-            for j in range(3):
-                bot_mesh.vectors[i][j] = circle_bot[f[j], :]
-                top_mesh.vectors[i][j] = circle_top[f[j], :]
+        bot_mesh = mesh_utils.vertices_faces_to_trimesh(circle_bot, tri.simplices)
+        top_mesh = mesh_utils.vertices_faces_to_trimesh(circle_top, tri.simplices)
 
         wall_mesh = wall_stl(circle_bot, circle_top)
         stl_city.append(combined_stl(top_mesh, wall_mesh, bot_mesh))
@@ -326,106 +310,104 @@ def make_contour(geo_simply, step_m):
 
 
 def make_mesh(contour, step_m):
-    """Создает сетку точек внутри контура"""
+    """Создает сетку точек внутри контура (векторизованно через numpy)"""
     mesh_points = [[] for _ in range(len(contour))]
     with Timer("Mesh generation"):
         for i, polygon in enumerate(contour):
             minx, miny, maxx, maxy = polygon.bounds
-            for x in frange(minx, maxx, step_m):
-                for y in frange(miny, maxy, step_m):
-                    point = Point(x, y)
-                    mesh_points[i].append(point)
+            # Векторизованная генерация сетки
+            x_vals = np.arange(minx, maxx, step_m)
+            y_vals = np.arange(miny, maxy, step_m)
+            if len(x_vals) == 0 or len(y_vals) == 0:
+                continue
+            xx, yy = np.meshgrid(x_vals, y_vals)
+            points = [Point(x, y) for x, y in zip(xx.ravel(), yy.ravel())]
+            mesh_points[i] = points
     return mesh_points
 
 
 def filter_mesh(contour, mesh_points):
-    """Фильтрует точки сетки, оставляя только те, что внутри контура"""
+    """Фильтрует точки сетки, оставляя только те, что внутри контура (векторизованно)"""
+    try:
+        from shapely import contains_xy
+    except ImportError:
+        contains_xy = None
     mesh_inside = []
     with Timer("Mesh filtering"):
         for i, polygon in enumerate(contour):
-            gdf_points = gpd.GeoDataFrame({'geometry': mesh_points[i]})
-            mesh_inside.append(gdf_points[gdf_points.within(polygon)])
+            if len(mesh_points[i]) == 0:
+                mesh_inside.append(gpd.GeoDataFrame({'geometry': []}))
+                continue
+            coords = np.array([(p.x, p.y) for p in mesh_points[i]])
+            if contains_xy is not None:
+                mask = contains_xy(polygon, coords[:, 0], coords[:, 1])
+            else:
+                mask = np.array([polygon.contains(Point(c)) for c in coords])
+            inside_points = [Point(x, y) for x, y in coords[mask]]
+            mesh_inside.append(gpd.GeoDataFrame({'geometry': inside_points}))
     return mesh_inside
 
 
 def area_stl(contour, my_mesh):
-    """Создает поверхность области"""
+    """Создает поверхность области (векторизованно через trimesh)"""
     with Timer("Area STL generation"):
-        tri_area = Delaunay(my_mesh[:, :2])
         polygon = Polygon(contour)
-        triangle = [Polygon(my_mesh[simplex]) for simplex in tri_area.simplices]
-
-        gdf_points = gpd.GeoDataFrame({'geometry': triangle})
-        filtered_triangles_area = gdf_points[gdf_points.within(polygon)]
-
-        area_surface_mesh = mesh.Mesh(np.zeros(len(filtered_triangles_area), dtype=mesh.Mesh.dtype))
-        for i, f in enumerate(filtered_triangles_area.geometry):
-            area_surface_mesh.vectors[i] = np.array(f.exterior.coords[:3])
-    return area_surface_mesh
+        # Delaunay по my_mesh[:, :2], фильтр треугольников по polygon
+        tri_area = Delaunay(my_mesh[:, :2])
+        # Векторизованная фильтрация: центроиды треугольников внутри полигона
+        centroids = my_mesh[tri_area.simplices][:, :, :2].mean(axis=1)
+        try:
+            from shapely import contains_xy
+            mask = contains_xy(polygon, centroids[:, 0], centroids[:, 1])
+        except ImportError:
+            mask = np.array([polygon.contains(Point(c)) for c in centroids])
+        valid_faces = tri_area.simplices[mask]
+        return mesh_utils.vertices_faces_to_trimesh(my_mesh, valid_faces)
 
 
 def wall_stl(contour, contour_zero):
-    """Создает стенки STL"""
+    """Создает стенки STL (векторизованно)"""
     with Timer("Wall STL generation"):
         assert len(contour_zero) == len(contour)
-        len_wall = len(contour_zero)
-
-        wall_triangles = []
-        for i in range(0, len_wall - 1):
-            wall_triangles.append([i + 1, len_wall + i, len_wall + i + 1])
-            wall_triangles.append([i, i + 1, len_wall + i])
-        wall_triangles.append([0, 2 * len_wall - 1, len_wall])
-        wall_triangles.append([len_wall - 1, 0, 2 * len_wall - 1])
-
-        wall_points = np.concatenate((contour_zero, contour))
-
-        wall_surface_mesh = mesh.Mesh(np.zeros(len(wall_triangles), dtype=mesh.Mesh.dtype))
-        for i, f in enumerate(wall_triangles):
-            for j in range(3):
-                wall_surface_mesh.vectors[i][j] = wall_points[f[j], :]
-    return wall_surface_mesh
+        n = len(contour_zero)
+        # contour_zero — нижний слой (индексы 0..n-1), contour — верхний (n..2n-1)
+        i = np.arange(n - 1)
+        # Два треугольника на каждый сегмент
+        faces_1 = np.column_stack([i + 1, n + i, n + i + 1])  # [i+1, n+i, n+i+1]
+        faces_2 = np.column_stack([i, i + 1, n + i])          # [i, i+1, n+i]
+        # Замыкающий сегмент (последний → первый)
+        close_1 = np.array([[0, 2 * n - 1, n]])
+        close_2 = np.array([[n - 1, 0, 2 * n - 1]])
+        all_faces = np.vstack([faces_1, faces_2, close_1, close_2])
+        all_vertices = np.vstack([contour_zero, contour])
+        return mesh_utils.vertices_faces_to_trimesh(all_vertices, all_faces)
 
 
 def bottom_stl(contour_zero):
-    """Создает дно STL"""
+    """Создает дно STL (векторизованно)"""
     with Timer("Bottom STL generation"):
-        tri_bottom = Delaunay(contour_zero[:, :2])
         polygon = Polygon(contour_zero).buffer(0)
-        filtered_triangles_bottom = []
-        for simplex in tri_bottom.simplices:
-            triangle = Polygon(contour_zero[simplex])
-            if polygon.contains(triangle):
-                filtered_triangles_bottom.append(simplex)
-
-        bottom_surface_mesh = mesh.Mesh(np.zeros(len(filtered_triangles_bottom), dtype=mesh.Mesh.dtype))
-        for i, f in enumerate(filtered_triangles_bottom):
-            for j in range(3):
-                bottom_surface_mesh.vectors[i][j] = contour_zero[f[j], :]
-    return bottom_surface_mesh
+        tri_bottom = Delaunay(contour_zero[:, :2])
+        # Векторизованная фильтрация
+        centroids = contour_zero[tri_bottom.simplices][:, :, :2].mean(axis=1)
+        try:
+            from shapely import contains_xy
+            mask = contains_xy(polygon, centroids[:, 0], centroids[:, 1])
+        except ImportError:
+            mask = np.array([polygon.contains(Point(c)) for c in centroids])
+        valid_faces = tri_bottom.simplices[mask]
+        return mesh_utils.vertices_faces_to_trimesh(contour_zero, valid_faces)
 
 
 def combined_stl(area, wall, bottom):
-    """Объединяет несколько STL мешей в один"""
+    """Объединяет несколько STL мешей в один (через trimesh)"""
     with Timer("STL combination"):
-        combined_vectors = np.concatenate([area.vectors, wall.vectors, bottom.vectors])
-        combined_mesh = mesh.Mesh(np.zeros(combined_vectors.shape[0], dtype=mesh.Mesh.dtype))
-        for i, f in enumerate(combined_vectors):
-            combined_mesh.vectors[i] = f
-        combined_mesh.update_normals()
-    return combined_mesh
+        return mesh_utils.combine_meshes([area, wall, bottom])
 
 
 def vertices_faces_to_mesh(vertices, faces):
-    """Преобразует вершины и грани в STL меш"""
-    if vertices is None or faces is None or len(vertices) == 0 or len(faces) == 0:
-        return None
-    
-    stl_mesh = mesh.Mesh(np.zeros(len(faces), dtype=mesh.Mesh.dtype))
-    for i, face in enumerate(faces):
-        stl_mesh.vectors[i] = vertices[face]
-    
-    stl_mesh.update_normals()
-    return stl_mesh
+    """Преобразует вершины и грани в STL меш (через trimesh)"""
+    return mesh_utils.vertices_faces_to_trimesh(vertices, faces)
 
 
 def make_stl_obl(utm_contour, utm_mesh, utm_contour_zero, overlay_distance=None):
@@ -470,10 +452,9 @@ def make_stl_obl(utm_contour, utm_mesh, utm_contour_zero, overlay_distance=None)
                 wall = wall_stl(contour_scaled, contour_zero_scaled)
 
                 if overlay_distance is not None:
-                    bottom = copy.deepcopy(area)
-                    for vector in bottom.vectors:
-                        vector[:, 2] -= offset_mm  # Смещаем все вершины вниз
-                        vector[:, 2] = np.maximum(vector[:, 2], 0)  # Не опускаемся ниже z=0
+                    bottom = area.copy()
+                    bottom.vertices[:, 2] -= offset_mm  # Смещаем все вершины вниз
+                    bottom.vertices[:, 2] = np.maximum(bottom.vertices[:, 2], 0)  # Не опускаемся ниже z=0
                 else:
                     bottom = bottom_stl(contour_zero_scaled)
 

@@ -9,3 +9,5 @@ rasterio
 pyproj
 shapely
 argcomplete
+trimesh
+mapbox-earcut

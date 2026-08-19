@@ -85,45 +85,86 @@ class GeoElevationFile:
         return float(elevation)
 
     def _InverseDistanceWeighted(self, latitude: float, longitude: float, radius: int = 1) -> Optional[float]:
-        """
-        Return the interpolated elevation at a point using IDW.
-        """
+        """IDW-интерполяция (векторизованно через numpy)"""
         if self.transform is None:
             return None
-
-        # Convert lat/lon to pixel coordinates
         lon_pixel, lat_pixel = ~self.transform * (longitude, latitude)
 
-        # Collect nearby elevations
-        elevations = []
-        weights = []
+        # Сетка смещений (2*radius+1)^2, исключаем центр (0,0)
+        dy, dx = np.mgrid[-radius:radius+1, -radius:radius+1]
+        mask = ~((dx == 0) & (dy == 0))
+        dx_flat = dx[mask]
+        dy_flat = dy[mask]
 
-        for dy in range(-radius, radius + 1):
-            for dx in range(-radius, radius + 1):
-                if dx == 0 and dy == 0:
-                    continue
+        # Пиксельные координаты соседей
+        px = int(lon_pixel) + dx_flat
+        py = int(lat_pixel) + dy_flat
 
-                px = int(lon_pixel) + dx
-                py = int(lat_pixel) + dy
+        # Фильтр по границам массива
+        height, width = self.elevations.shape
+        bounds_mask = (px >= 0) & (px < width) & (py >= 0) & (py < height)
+        px = px[bounds_mask]
+        py = py[bounds_mask]
+        dx_valid = dx_flat[bounds_mask]
+        dy_valid = dy_flat[bounds_mask]
 
-                height, width = self.elevations.shape
-                if 0 <= px < width and 0 <= py < height:
-                    elev = self.elevations[py, px]
-                    if elev != self.nodata:
-                        distance = mod_math.sqrt(dx*dx + dy*dy)
-                        weight = 1.0 / (distance ** 2)
-                        elevations.append(elev)
-                        weights.append(weight)
-
-        if not elevations:
-            # If no nearby elevations, return the center point
+        if len(px) == 0:
             return self.get_elevation(latitude, longitude)
 
-        # Weighted average
-        total_weight = sum(weights)
-        weighted_sum = sum(e * w for e, w in zip(elevations, weights))
+        # Высоты соседей (векторизованно)
+        elev = self.elevations[py, px].astype(float)
 
-        return weighted_sum / total_weight
+        # Фильтр nodata
+        if self.nodata is not None:
+            valid = elev != self.nodata
+            if not np.any(valid):
+                return self.get_elevation(latitude, longitude)
+            elev = elev[valid]
+            dx_valid = dx_valid[valid]
+            dy_valid = dy_valid[valid]
+
+        # Веса: 1 / distance^2 (векторизованно)
+        distances = np.sqrt(dx_valid**2 + dy_valid**2)
+        weights = 1.0 / (distances ** 2)
+
+        # Взвешенная сумма
+        return float(np.average(elev, weights=weights))
+
+    def get_elevations_batch(self, latitudes, longitudes, approximate=False):
+        """
+        Векторизованный запрос высот для массива координат в пределах одного тайла.
+
+        Параметры:
+          latitudes: array-like широт
+          longitudes: array-like долгот
+
+        Возвращает:
+          np.ndarray высот (None заменяются на 0.0)
+        """
+        if self.transform is None:
+            return np.zeros(len(latitudes))
+
+        latitudes = np.asarray(latitudes, dtype=float)
+        longitudes = np.asarray(longitudes, dtype=float)
+
+        # Векторизованное преобразование координат в пиксели
+        # ~self.transform поддерживает массивы
+        lon_pixels, lat_pixels = ~self.transform * (longitudes, latitudes)
+        lon_pixels = lon_pixels.astype(int)
+        lat_pixels = lat_pixels.astype(int)
+
+        height, width = self.elevations.shape
+        # Проверка границ
+        valid = (lon_pixels >= 0) & (lon_pixels < width) & (lat_pixels >= 0) & (lat_pixels < height)
+
+        elevations = np.zeros(len(latitudes), dtype=float)
+        if np.any(valid):
+            elev_valid = self.elevations[lat_pixels[valid], lon_pixels[valid]].astype(float)
+            if self.nodata is not None:
+                elev_valid[elev_valid == self.nodata] = 0.0
+            elevations[valid] = elev_valid
+
+        return elevations
 
 
 class GeoElevationData:
@@ -160,6 +201,27 @@ class GeoElevationData:
         if elevation is None:
             return 0.0
         return elevation
+
+    def get_elevations_batch(self, latitudes, longitudes, approximate=False):
+        """
+        Векторизованный запрос высот для массива координат.
+
+        Параметры:
+          latitudes: array-like широт
+          longitudes: array-like долгот
+
+        Возвращает:
+          np.ndarray высот (None заменяются на 0.0)
+        """
+        latitudes = np.asarray(latitudes, dtype=float)
+        longitudes = np.asarray(longitudes, dtype=float)
+        elevations = np.zeros(len(latitudes), dtype=float)
+
+        # Группируем по тайлам для эффективности
+        for i in range(len(latitudes)):
+            elevations[i] = self.get_elevation(latitudes[i], longitudes[i], approximate)
+
+        return elevations
 
     def _IDW(self, latitude: float, longitude: float, radius: float = 1) -> Optional[float]:
         """

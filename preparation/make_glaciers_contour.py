@@ -1,13 +1,18 @@
 # -*- coding: utf-8 -*-
 """
-Скрипт для загрузки ледников и фильтрации по контуру из contour.geojson
+Скрипт для загрузки ледников и фильтрации по контуру из contour.geojson.
+
+Источником данных служит OpenStreetMap (Overpass API). Загружаются:
+  - ледники: natural=glacier
+
+Результат сохраняется в glaciers_contour.geojson в проекции WGS84.
 """
 
 import argparse
 import geopandas as gpd
-from shapely.geometry import box
+from shapely.geometry import shape, mapping
+from OSMPythonTools.overpass import Overpass
 import matplotlib.pyplot as plt
-from _download_glacier_data import GlacierDataDownloader, download_glaciers_for_region
 import logging
 import sys
 import os
@@ -15,6 +20,14 @@ import os
 # Добавляем корневую директорию в путь для импорта myLib
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import myLib
+
+# Добавляем директорию скрипта в путь для импорта geo_utils
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from geo_utils import (
+    bbox_cache_path, load_from_cache, save_to_cache,
+    get_contour_bounds, filter_by_contour,
+    generalize_geometries, smooth_geometry_chaikin,
+)
 
 # Настройка логирования
 logging.basicConfig(
@@ -24,109 +37,134 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-def get_contour_bounds(contour_file: str = "contour.geojson"):
+def download_glaciers_from_osm(min_lon: float, min_lat: float,
+                               max_lon: float, max_lat: float,
+                               use_cache: bool = True) -> gpd.GeoDataFrame:
     """
-    Получает границы из файла контура.
-    
+    Загружает ледники из OpenStreetMap через Overpass API по bounding box.
+
     Args:
-        contour_file: Путь к файлу контура
-        
+        min_lon: Минимальная долгота
+        min_lat: Минимальная широта
+        max_lon: Максимальная долгота
+        max_lat: Максимальная широта
+        use_cache: Использовать кеш (по умолчанию True)
+
     Returns:
-        GeoDataFrame с контуром и его границы
+        GeoDataFrame с ледниками (WGS84)
     """
-    logger.info(f"Загрузка контура из {contour_file}")
-    
-    # Читаем контур
-    contour_gdf = gpd.read_file(contour_file)
-    
-    # Убеждаемся, что контур в WGS84
-    if contour_gdf.crs != myLib.WGS84:
-        logger.info(f"Преобразование контура из {contour_gdf.crs} в {myLib.WGS84}")
-        contour_gdf = contour_gdf.to_crs(myLib.WGS84)
-    
-    # Получаем границы
-    bounds = contour_gdf.total_bounds
-    logger.info(f"Границы контура: min_lon={bounds[0]:.4f}, min_lat={bounds[1]:.4f}, "
-                f"max_lon={bounds[2]:.4f}, max_lat={bounds[3]:.4f}")
-    
-    return contour_gdf, bounds
+    cache_path = bbox_cache_path("glaciers_osm", min_lon, min_lat, max_lon, max_lat)
 
+    # Пробуем загрузить из кеша
+    if use_cache:
+        cached = load_from_cache(cache_path)
+        if cached is not None:
+            return cached
 
-def filter_glaciers_by_contour(glaciers_gdf: gpd.GeoDataFrame,
-                               contour_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
+    logger.info("Загрузка ледников из OpenStreetMap (Overpass API)")
+
+    overpass = Overpass()
+
+    # Запрос: ледники внутри bounding box.
+    # Заголовок [out:json][timeout:...] добавляет сам OSMPythonTools.
+    query = f"""
+    (
+      way["natural"="glacier"]({min_lat},{min_lon},{max_lat},{max_lon});
+      relation["natural"="glacier"]({min_lat},{min_lon},{max_lat},{max_lon});
+    );
+    out geom;
     """
-    Фильтрует ледники, оставляя только те, что находятся внутри контура,
-    и обрезает их по границам контура.
-    
-    Args:
-        glaciers_gdf: GeoDataFrame с ледниками
-        contour_gdf: GeoDataFrame с контуром
-        
-    Returns:
-        GeoDataFrame с отфильтрованными и обрезанными ледниками
-    """
-    logger.info("Фильтрация ледников по контуру")
-    
-    # Получаем геометрию контура (предполагаем, что это один полигон)
-    contour_geometry = contour_gdf.geometry.iloc[0]
-    
-    # Фильтруем ледники, которые пересекают контур
-    intersecting_glaciers = glaciers_gdf[glaciers_gdf.intersects(contour_geometry)]
-    
-    logger.info(f"Найдено {len(intersecting_glaciers)} ледников, пересекающих контур")
-    
-    # Обрезаем ледники по границам контура
-    filtered_glaciers = intersecting_glaciers.copy()
-    filtered_glaciers['geometry'] = intersecting_glaciers['geometry'].intersection(contour_geometry)
-    
-    # Удаляем пустые геометрии (если ледник полностью вне контура)
-    filtered_glaciers = filtered_glaciers[~filtered_glaciers.geometry.is_empty]
-    
-    logger.info(f"После обрезки: {len(filtered_glaciers)} ледников внутри контура")
-    
-    return filtered_glaciers
+
+    logger.info("Выполнение запроса к Overpass API...")
+    result = overpass.query(query)
+    elements = result.elements()
+    logger.info(f"Получено {len(elements)} элементов из OSM")
+
+    features = []
+    for element in elements:
+        try:
+            geometry = element.geometry()
+            if geometry is None:
+                continue
+            geom = shape(geometry)
+            if geom.is_empty:
+                continue
+
+            tags = element.tags() or {}
+            props = {
+                'osm_id': element.id(),
+                'osm_type': element.type(),
+                'name': tags.get('name', ''),
+                'natural': tags.get('natural', ''),
+                'glacier_type': tags.get('glacier:type', ''),
+            }
+            features.append({'type': 'Feature', 'properties': props,
+                             'geometry': mapping(geom)})
+        except Exception as e:
+            logger.warning(f"Не удалось обработать элемент {element.id()}: {e}")
+            continue
+
+    if not features:
+        logger.warning("Не найдено ледников в OSM для заданного bbox")
+        return gpd.GeoDataFrame()
+
+    gdf = gpd.GeoDataFrame.from_features(features, crs=myLib.WGS84)
+    logger.info(f"Сформировано {len(gdf)} ледников")
+
+    # Сохраняем в кеш
+    if use_cache:
+        save_to_cache(gdf, cache_path)
+
+    return gdf
 
 
-def visualize_results(contour_gdf: gpd.GeoDataFrame, 
-                     glaciers_gdf: gpd.GeoDataFrame,
-                     filtered_glaciers: gpd.GeoDataFrame,
-                     output_file: str = "glaciers_in_contour.png"):
+def visualize_results(contour_gdf: gpd.GeoDataFrame,
+                      glaciers_gdf: gpd.GeoDataFrame,
+                      filtered_glaciers: gpd.GeoDataFrame,
+                      simplified_glaciers: gpd.GeoDataFrame = None,
+                      output_file: str = "glaciers_in_contour.png"):
     """
     Визуализирует контур и ледники.
-    
+
+    Неупрощённые объекты выводятся с alpha=0.1, упрощённые — поверх них.
+
     Args:
         contour_gdf: GeoDataFrame с контуром
         glaciers_gdf: GeoDataFrame со всеми ледниками
-        filtered_glaciers: GeoDataFrame с отфильтрованными ледниками
+        filtered_glaciers: GeoDataFrame с отфильтрованными (неупрощёнными) ледниками
+        simplified_glaciers: GeoDataFrame с упрощёнными ледниками (опционально)
         output_file: Имя файла для сохранения визуализации
     """
     fig, ax = plt.subplots(figsize=(12, 10))
-    
-    # Отображаем все ледники (полупрозрачными)
+
+    # Неупрощённые объекты — полупрозрачные (alpha=0.1)
     if not glaciers_gdf.empty:
-        glaciers_gdf.plot(ax=ax, color='lightblue', edgecolor='blue', 
-                         alpha=0.3, label='Все ледники')
-    
-    # Отображаем контур
-    contour_gdf.plot(ax=ax, facecolor='none', edgecolor='red', 
-                    linewidth=2, linestyle='--', label='Контур')
-    
-    # Отображаем ледники внутри контура
+        glaciers_gdf.plot(ax=ax, color='lightblue', edgecolor='blue',
+                         alpha=0.1, label='Все ледники (неупрощённые)')
+
+    contour_gdf.plot(ax=ax, facecolor='none', edgecolor='red',
+                     linewidth=2, linestyle='--', label='Контур')
+
+    # Неупрощённые отфильтрованные объекты — полупрозрачные (alpha=0.1)
     if not filtered_glaciers.empty:
         filtered_glaciers.plot(ax=ax, color='darkblue', edgecolor='navy',
-                              alpha=0.7, linewidth=2, label='Ледники в контуре')
-    
-    # Устанавливаем границы по контуру
+                              alpha=0.1, linewidth=1, label='В контуре (неупрощённые)')
+
+    # Упрощённые объекты — чётко поверх
+    if simplified_glaciers is not None and not simplified_glaciers.empty:
+        simplified_glaciers.plot(ax=ax, color='darkblue', edgecolor='navy',
+                                alpha=0.7, linewidth=2, label='В контуре (упрощённые)')
+
     bounds = contour_gdf.total_bounds
     ax.set_xlim(bounds[0] - 0.1, bounds[2] + 0.1)
     ax.set_ylim(bounds[1] - 0.1, bounds[3] + 0.1)
-    
+
     ax.set_xlabel('Долгота')
     ax.set_ylabel('Широта')
     ax.set_title('Ледники внутри контура')
     ax.grid(True, alpha=0.3)
     ax.legend()
-    
+
     plt.tight_layout()
     plt.show()
 
@@ -136,7 +174,31 @@ def main():
     Основная функция для загрузки и фильтрации ледников по контуру.
     """
     parser = argparse.ArgumentParser(
-        description="Загрузка ледников по контуру"
+        description="Загрузка ледников по контуру из OpenStreetMap"
+    )
+    parser.add_argument(
+        '--buffer', type=float, default=0.0,
+        help='Размер буфера в градусах для объединения близких полигонов '
+             'и сглаживания рваных краёв (buffer-in/buffer-out). По умолчанию 0.'
+    )
+    parser.add_argument(
+        '--min-area', type=float, default=0.0,
+        help='Минимальная площадь полигона в кв. градусах; меньшие удаляются. '
+             'По умолчанию 0 (не фильтровать).'
+    )
+    parser.add_argument(
+        '--simplify', type=float, default=0.0,
+        help='Допуск упрощения контура в градусах (алгоритм Дугласа-Пекера). '
+             'По умолчанию 0 (не упрощать).'
+    )
+    parser.add_argument(
+        '--smooth', type=int, default=0,
+        help='Количество итераций сглаживания Chaikin для получения плавных '
+             'кривых. По умолчанию 0 (не сглаживать). Рекомендуется 2-5.'
+    )
+    parser.add_argument(
+        '--no-cache', action='store_true',
+        help='Не использовать кеш OSM данных, выполнить новый запрос к Overpass API'
     )
     parser.add_argument(
         '--plot', '-p', action='store_true',
@@ -144,65 +206,58 @@ def main():
     )
     args = parser.parse_args()
 
-    print("=== Поиск ледников внутри контура ===\n")
-    
+    print("=== Поиск ледников внутри контура (OpenStreetMap) ===\n")
+
     # 1. Загружаем контур
     contour_gdf, bounds = get_contour_bounds("contour.geojson")
-    
-    # 2. Определяем источник данных на основе границ контура
-    # Контур находится на Кавказе (примерно 42°E, 43°N)
-    # Используем RGI регион 10 (Caucasus/Middle East)
-    
-    logger.info("Загрузка ледников для региона Кавказ (RGI регион 10)")
-    
-    # 3. Загружаем ледники
-    downloader = GlacierDataDownloader()
-    
-    # Сначала пробуем Natural Earth (быстро)
-    logger.info("Попытка загрузки из Natural Earth...")
-    glaciers_gdf = downloader.download_natural_earth_glaciers("temp_glaciers.geojson")
-    
+
+    # 2. Загружаем ледники из OSM по bounding box контура
+    glaciers_gdf = download_glaciers_from_osm(
+        bounds[0], bounds[1], bounds[2], bounds[3],
+        use_cache=not args.no_cache
+    )
+
     if glaciers_gdf.empty:
-        logger.warning("Natural Earth не дал результатов, пробуем RGI...")
-        # Если Natural Earth не сработал, пробуем RGI
-        glaciers_gdf = downloader.download_rgi_data(10, "temp_glaciers.geojson")
-    
-    if glaciers_gdf.empty:
-        logger.warning("RGI не дал результатов, пробуем GLIMS...")
-        # Если RGI не сработал, пробуем GLIMS
-        glaciers_gdf = downloader.download_glims_data(
-            "Кавказ", bounds[0], bounds[1], bounds[2], bounds[3],
-            "temp_glaciers.geojson"
-        )
-    
-    if glaciers_gdf.empty:
-        logger.error("Не удалось загрузить данные о ледниках ни из одного источника")
+        logger.error("Не удалось загрузить данные о ледниках из OpenStreetMap")
         return
-    
-    # Убеждаемся, что ледники в WGS84
+
+    # Убеждаемся, что данные в WGS84
     if glaciers_gdf.crs != myLib.WGS84:
         logger.info(f"Преобразование ледников из {glaciers_gdf.crs} в {myLib.WGS84}")
         glaciers_gdf = glaciers_gdf.to_crs(myLib.WGS84)
-    
-    # 4. Фильтруем ледники по контуру
-    filtered_glaciers = filter_glaciers_by_contour(glaciers_gdf, contour_gdf)
-    
-    # 5. Визуализируем результаты (только если запрошено)
+
+    # 3. Фильтруем по контуру
+    filtered_glaciers = filter_by_contour(glaciers_gdf, contour_gdf, label="ледников")
+
+    # 3.1 Обобщаем геометрии, если задан хотя бы один параметр
+    use_generalize = (args.buffer > 0 or args.min_area > 0 or args.simplify > 0 or args.smooth > 0)
+    simplified_glaciers = None
+    if use_generalize:
+        simplified_glaciers = generalize_geometries(
+            filtered_glaciers,
+            buffer_size=args.buffer,
+            min_area=args.min_area,
+            simplify_tolerance=args.simplify,
+            smooth_iterations=args.smooth
+        )
+
+    # 4. Визуализируем результаты (только если запрошено)
     if args.plot:
-        visualize_results(contour_gdf, glaciers_gdf, filtered_glaciers)
-    
-    # 6. Сохраняем результаты
-    if not filtered_glaciers.empty:
+        visualize_results(contour_gdf, glaciers_gdf, filtered_glaciers, simplified_glaciers)
+
+    # 5. Сохраняем результаты
+    # Если включено упрощение — сохраняем упрощённые, иначе исходные
+    result_glaciers = simplified_glaciers if simplified_glaciers is not None else filtered_glaciers
+
+    if not result_glaciers.empty:
         output_file = "glaciers_contour.geojson"
-        # Убеждаемся, что сохраняем в WGS84
-        if filtered_glaciers.crs != myLib.WGS84:
-            filtered_glaciers = filtered_glaciers.to_crs(myLib.WGS84)
-        filtered_glaciers.to_file(output_file, driver='GeoJSON')
+        if result_glaciers.crs != myLib.WGS84:
+            result_glaciers = result_glaciers.to_crs(myLib.WGS84)
+        result_glaciers.to_file(output_file, driver='GeoJSON')
         logger.info(f"Ледники внутри контура сохранены в {output_file} (CRS: {myLib.WGS84})")
-        
     else:
         print("\nЛедники внутри указанного контура не найдены.")
-        print("Возможно, в данном регионе нет ледников или они слишком малы для текущего источника данных.")
+        print("Возможно, в данном регионе нет ледников или данные OSM неполны.")
 
 
 if __name__ == "__main__":

@@ -22,72 +22,20 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import myLib
 
+# Добавляем директорию скрипта в путь для импорта geo_utils
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from geo_utils import (
+    bbox_cache_path, load_from_cache, save_to_cache,
+    get_contour_bounds, filter_by_contour,
+    generalize_geometries, smooth_geometry_chaikin,
+)
+
 # Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
-
-
-def get_contour_bounds(contour_file: str = "contour.geojson"):
-    """
-    Получает границы из файла контура.
-
-    Args:
-        contour_file: Путь к файлу контура
-
-    Returns:
-        GeoDataFrame с контуром и его границы
-    """
-    logger.info(f"Загрузка контура из {contour_file}")
-
-    contour_gdf = gpd.read_file(contour_file)
-
-    if contour_gdf.crs != myLib.WGS84:
-        logger.info(f"Преобразование контура из {contour_gdf.crs} в {myLib.WGS84}")
-        contour_gdf = contour_gdf.to_crs(myLib.WGS84)
-
-    bounds = contour_gdf.total_bounds
-    logger.info(f"Границы контура: min_lon={bounds[0]:.4f}, min_lat={bounds[1]:.4f}, "
-                f"max_lon={bounds[2]:.4f}, max_lat={bounds[3]:.4f}")
-
-    return contour_gdf, bounds
-
-
-def _bbox_cache_path(prefix: str, min_lon: float, min_lat: float,
-                     max_lon: float, max_lat: float) -> str:
-    """Формирует путь к кеш-файлу на основе bounding box."""
-    cache_dir = "cache"
-    os.makedirs(cache_dir, exist_ok=True)
-    bbox_str = f"{min_lon:.4f}_{min_lat:.4f}_{max_lon:.4f}_{max_lat:.4f}"
-    return os.path.join(cache_dir, f"{prefix}_{bbox_str}.geojson")
-
-
-def _load_from_cache(cache_path: str) -> gpd.GeoDataFrame | None:
-    """Пытается загрузить данные из кеш-файла."""
-    if os.path.exists(cache_path):
-        logger.info(f"Загрузка из кеша: {cache_path}")
-        try:
-            gdf = gpd.read_file(cache_path)
-            if gdf.crs is None:
-                gdf.set_crs(myLib.WGS84, inplace=True)
-            logger.info(f"Загружено {len(gdf)} объектов из кеша")
-            return gdf
-        except Exception as e:
-            logger.warning(f"Не удалось прочитать кеш {cache_path}: {e}")
-    return None
-
-
-def _save_to_cache(gdf: gpd.GeoDataFrame, cache_path: str):
-    """Сохраняет данные в кеш-файл."""
-    logger.info(f"Сохранение в кеш: {cache_path}")
-    try:
-        if gdf.crs is None:
-            gdf.set_crs(myLib.WGS84, inplace=True)
-        gdf.to_file(cache_path, driver='GeoJSON')
-    except Exception as e:
-        logger.warning(f"Не удалось сохранить кеш {cache_path}: {e}")
 
 
 def download_water_from_osm(min_lon: float, min_lat: float,
@@ -106,11 +54,11 @@ def download_water_from_osm(min_lon: float, min_lat: float,
     Returns:
         GeoDataFrame с водными объектами (WGS84)
     """
-    cache_path = _bbox_cache_path("water_osm", min_lon, min_lat, max_lon, max_lat)
+    cache_path = bbox_cache_path("water_osm", min_lon, min_lat, max_lon, max_lat)
 
     # Пробуем загрузить из кеша
     if use_cache:
-        cached = _load_from_cache(cache_path)
+        cached = load_from_cache(cache_path)
         if cached is not None:
             return cached
 
@@ -171,107 +119,9 @@ def download_water_from_osm(min_lon: float, min_lat: float,
 
     # Сохраняем в кеш
     if use_cache:
-        _save_to_cache(gdf, cache_path)
+        save_to_cache(gdf, cache_path)
 
     return gdf
-
-
-def filter_water_by_contour(water_gdf: gpd.GeoDataFrame,
-                            contour_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """
-    Фильтрует водные объекты, оставляя только те, что пересекают контур,
-    и обрезает их по границам контура.
-
-    Args:
-        water_gdf: GeoDataFrame с водными объектами
-        contour_gdf: GeoDataFrame с контуром
-
-    Returns:
-        GeoDataFrame с отфильтрованными и обрезанными водными объектами
-    """
-    logger.info("Фильтрация водных объектов по контуру")
-
-    contour_geometry = contour_gdf.geometry.iloc[0]
-
-    intersecting = water_gdf[water_gdf.intersects(contour_geometry)]
-    logger.info(f"Найдено {len(intersecting)} объектов, пересекающих контур")
-
-    filtered = intersecting.copy()
-    filtered['geometry'] = intersecting['geometry'].intersection(contour_geometry)
-
-    # Удаляем пустые геометрии
-    filtered = filtered[~filtered.geometry.is_empty]
-    filtered = filtered[~filtered.geometry.isna()]
-
-    logger.info(f"После обрезки: {len(filtered)} объектов внутри контура")
-    return filtered
-
-
-def generalize_geometries(gdf: gpd.GeoDataFrame,
-                         buffer_size: float = 0.0,
-                         min_area: float = 0.0,
-                         simplify_tolerance: float = 0.0) -> gpd.GeoDataFrame:
-    """
-    Обобщает геометрии: объединяет близкие/пересекающиеся полигоны в один,
-    сглаживает рваные границы, удаляет мелкие фрагменты и упрощает контур.
-
-    Алгоритм:
-      1. Объединение всех геометрий в одну (dissolve) — сливает пересекающиеся
-         и касающиеся полигоны в единый Multipolygon.
-      2. Положительный буфер (buffer_size) — заполняет щели между близкими
-         кусками и сглаживает рваные края.
-      3. Отрицательный буфер того же размера — возвращает исходную площадь,
-         сохраняя сглаженную форму (приём buffer-in/buffer-out).
-      4. Удаление полигонов меньше min_area — отсекает мелкий мусор.
-      5. Упрощение (simplify_tolerance) — алгоритм Дугласа-Пекера для
-         уменьшения числа точек.
-
-    Args:
-        gdf: GeoDataFrame с объектами (WGS84)
-        buffer_size: Размер буфера в градусах для объединения/сглаживания
-        min_area: Минимальная площадь полигона в квадратных градусах;
-                  меньшие удаляются
-        simplify_tolerance: Допуск упрощения в градусах (0 — не упрощать)
-
-    Returns:
-        GeoDataFrame с обобщёнными геометриями (одна строка на связный кластер)
-    """
-    logger.info(f"Обобщение геометрий: buffer={buffer_size}, "
-                f"min_area={min_area}, simplify={simplify_tolerance}")
-
-    if gdf.empty:
-        return gdf
-
-    # 1. Объединяем все геометрии в одну
-    from shapely.ops import unary_union
-    merged = unary_union(list(gdf.geometry))
-    logger.info(f"После объединения: {len(merged.geoms) if hasattr(merged, 'geoms') else 1} компонент(ов)")
-
-    # 2-3. Сглаживание буфером: расширить → сжать (buffer-in/buffer-out)
-    if buffer_size > 0:
-        merged = merged.buffer(buffer_size).buffer(-buffer_size)
-        merged = merged.simplify(0)  # убираем возможные артефакты
-
-    # 4. Удаляем мелкие полигоны
-    if min_area > 0:
-        if hasattr(merged, 'geoms'):
-            kept = [g for g in merged.geoms if g.area >= min_area]
-            merged = type(merged)(kept) if kept else merged.__class__()
-        elif merged.area < min_area:
-            merged = merged.__class__()
-
-    # 5. Упрощение контура
-    if simplify_tolerance > 0:
-        merged = merged.simplify(simplify_tolerance, preserve_topology=True)
-
-    # Разбиваем обратно на отдельные полигоны для удобства
-    if hasattr(merged, 'geoms'):
-        geometries = [g for g in merged.geoms if not g.is_empty]
-    else:
-        geometries = [merged] if not merged.is_empty else []
-
-    logger.info(f"После обобщения: {len(geometries)} связных кластер(ов)")
-    return gpd.GeoDataFrame({'geometry': geometries}, crs=gdf.crs)
 
 
 def visualize_results(contour_gdf: gpd.GeoDataFrame,
@@ -378,7 +228,7 @@ def main():
         water_gdf = water_gdf.to_crs(myLib.WGS84)
 
     # 3. Фильтруем по контуру
-    filtered_water = filter_water_by_contour(water_gdf, contour_gdf)
+    filtered_water = filter_by_contour(water_gdf, contour_gdf, label="водных объектов")
 
     # 3.1 Обобщаем геометрии, если задан хотя бы один параметр
     use_generalize = (args.buffer > 0 or args.min_area > 0 or args.simplify > 0)

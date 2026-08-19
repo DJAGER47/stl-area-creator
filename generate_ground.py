@@ -11,7 +11,7 @@ import numpy as np
 from shapely.geometry import shape
 
 import myLib
-from stl import mesh
+import mesh_utils
 
 logger = myLib.logger
 
@@ -60,14 +60,16 @@ def generate(obl_name: str, path_save: str, step_m: int, oblast, water, overlay_
             for i, polygon in enumerate(contour):
                 contour[i] = myLib.GetHeight(polygon.exterior.coords, step_m, water)
                 contour[i] = [(p[0], p[1], p[2] + add_height) for p in contour[i]]
-                min_h = min(min_h, min(contour[i], key=lambda x: x[2])[2])
-                max_h = max(max_h, max(contour[i], key=lambda x: x[2])[2])
+                z_vals = np.array([p[2] for p in contour[i]])
+                min_h = min(min_h, z_vals.min())
+                max_h = max(max_h, z_vals.max())
 
             for i, points in enumerate(area_mesh):
                 area_mesh[i] = myLib.GetHeight([(point.x, point.y) for point in points.geometry], step_m, water)
                 area_mesh[i] = [(p[0], p[1], p[2] + add_height) for p in area_mesh[i]]
-                min_h = min(min_h, min(area_mesh[i], key=lambda x: x[2])[2])
-                max_h = max(max_h, max(area_mesh[i], key=lambda x: x[2])[2])
+                z_vals = np.array([p[2] for p in area_mesh[i]])
+                min_h = min(min_h, z_vals.min())
+                max_h = max(max_h, z_vals.max())
 
             logger.info(f"{'Height range':<50} {min_h:.2f}m - {max_h:.2f}m")
             if add_height:
@@ -94,8 +96,9 @@ def generate(obl_name: str, path_save: str, step_m: int, oblast, water, overlay_
                 if not all_z:
                     logger.info(f"{'Shift skipped':<50} no height points")
                 else:
-                    min_h = min(all_z)
-                    max_h = max(all_z)
+                    all_z_arr = np.array(all_z)
+                    min_h = all_z_arr.min()
+                    max_h = all_z_arr.max()
                     shift_value = min_h - shift_min
                     logger.info(f"{'Min height (after filtering)':<50} {min_h:.2f}m")
                     logger.info(f"{'Shift value (min - target)':<50} {shift_value:.2f}m")
@@ -121,15 +124,11 @@ def generate(obl_name: str, path_save: str, step_m: int, oblast, water, overlay_
             if split:
                 for i, obl in enumerate(list_stl):
                     filename = f'{path_save}{obl_name}_{step_m}_{i}.stl'
-                    obl.save(filename)
+                    mesh_utils.save_stl(obl, filename)
             else:
-                combined_vectors = np.concatenate([obl.vectors for obl in list_stl])
-                combined_mesh = mesh.Mesh(np.zeros(combined_vectors.shape[0], dtype=mesh.Mesh.dtype))
-                for i, f in enumerate(combined_vectors):
-                    combined_mesh.vectors[i] = f
-                combined_mesh.update_normals()
+                combined_mesh = mesh_utils.combine_meshes(list_stl)
                 filename = f'{path_save}{obl_name}_{step_m}.stl'
-                combined_mesh.save(filename)
+                mesh_utils.save_stl(combined_mesh, filename)
 
             logger.info(f"Saved {filename}")
 

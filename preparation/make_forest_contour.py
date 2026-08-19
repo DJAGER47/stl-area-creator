@@ -24,96 +24,20 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import myLib
 
+# Добавляем директорию скрипта в путь для импорта geo_utils
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from geo_utils import (
+    bbox_cache_path, load_from_cache, save_to_cache,
+    get_contour_bounds, filter_by_contour,
+    generalize_geometries, smooth_geometry_chaikin,
+)
+
 # Настройка логирования
 logging.basicConfig(
     level=logging.INFO,
     format='%(asctime)s - %(levelname)s - %(message)s'
 )
 logger = logging.getLogger(__name__)
-
-
-def get_contour_bounds(contour_file: str = "contour.geojson"):
-    """
-    Получает границы из файла контура.
-
-    Args:
-        contour_file: Путь к файлу контура
-
-    Returns:
-        GeoDataFrame с контуром и его границы
-    """
-    logger.info(f"Загрузка контура из {contour_file}")
-
-    contour_gdf = gpd.read_file(contour_file)
-
-    if contour_gdf.crs != myLib.WGS84:
-        logger.info(f"Преобразование контура из {contour_gdf.crs} в {myLib.WGS84}")
-        contour_gdf = contour_gdf.to_crs(myLib.WGS84)
-
-    bounds = contour_gdf.total_bounds
-    logger.info(f"Границы контура: min_lon={bounds[0]:.4f}, min_lat={bounds[1]:.4f}, "
-                f"max_lon={bounds[2]:.4f}, max_lat={bounds[3]:.4f}")
-
-    return contour_gdf, bounds
-
-
-def _bbox_cache_path(prefix: str, min_lon: float, min_lat: float,
-                     max_lon: float, max_lat: float) -> str:
-    """
-    Формирует путь к кеш-файлу на основе bounding box.
-    
-    Args:
-        prefix: Префикс имени файла (напр. 'forest_osm')
-        min_lon, min_lat, max_lon, max_lat: Границы bbox
-        
-    Returns:
-        Путь к файлу кеша
-    """
-    cache_dir = "cache"
-    os.makedirs(cache_dir, exist_ok=True)
-    # Округляем до 4 знаков для читаемости
-    bbox_str = f"{min_lon:.4f}_{min_lat:.4f}_{max_lon:.4f}_{max_lat:.4f}"
-    return os.path.join(cache_dir, f"{prefix}_{bbox_str}.geojson")
-
-
-def _load_from_cache(cache_path: str) -> gpd.GeoDataFrame | None:
-    """
-    Пытается загрузить данные из кеш-файла.
-    
-    Args:
-        cache_path: Путь к файлу кеша
-        
-    Returns:
-        GeoDataFrame или None, если кеш не найден
-    """
-    if os.path.exists(cache_path):
-        logger.info(f"Загрузка из кеша: {cache_path}")
-        try:
-            gdf = gpd.read_file(cache_path)
-            if gdf.crs is None:
-                gdf.set_crs(myLib.WGS84, inplace=True)
-            logger.info(f"Загружено {len(gdf)} объектов из кеша")
-            return gdf
-        except Exception as e:
-            logger.warning(f"Не удалось прочитать кеш {cache_path}: {e}")
-    return None
-
-
-def _save_to_cache(gdf: gpd.GeoDataFrame, cache_path: str):
-    """
-    Сохраняет данные в кеш-файл.
-    
-    Args:
-        gdf: GeoDataFrame для сохранения
-        cache_path: Путь к файлу кеша
-    """
-    logger.info(f"Сохранение в кеш: {cache_path}")
-    try:
-        if gdf.crs is None:
-            gdf.set_crs(myLib.WGS84, inplace=True)
-        gdf.to_file(cache_path, driver='GeoJSON')
-    except Exception as e:
-        logger.warning(f"Не удалось сохранить кеш {cache_path}: {e}")
 
 
 def download_forest_from_osm(min_lon: float, min_lat: float,
@@ -133,11 +57,11 @@ def download_forest_from_osm(min_lon: float, min_lat: float,
     Returns:
         GeoDataFrame с лесными и зелёными объектами (WGS84)
     """
-    cache_path = _bbox_cache_path("forest_osm", min_lon, min_lat, max_lon, max_lat)
+    cache_path = bbox_cache_path("forest_osm", min_lon, min_lat, max_lon, max_lat)
 
     # Пробуем загрузить из кеша
     if use_cache:
-        cached = _load_from_cache(cache_path)
+        cached = load_from_cache(cache_path)
         if cached is not None:
             return cached
 
@@ -211,173 +135,9 @@ def download_forest_from_osm(min_lon: float, min_lat: float,
 
     # Сохраняем в кеш
     if use_cache:
-        _save_to_cache(gdf, cache_path)
+        save_to_cache(gdf, cache_path)
 
     return gdf
-
-
-def filter_forest_by_contour(forest_gdf: gpd.GeoDataFrame,
-                            contour_gdf: gpd.GeoDataFrame) -> gpd.GeoDataFrame:
-    """
-    Фильтрует лесные и зелёные объекты, оставляя только те, что пересекают контур,
-    и обрезает их по границам контура.
-
-    Args:
-        forest_gdf: GeoDataFrame с лесными и зелёными объектами
-        contour_gdf: GeoDataFrame с контуром
-
-    Returns:
-        GeoDataFrame с отфильтрованными и обрезанными объектами
-    """
-    logger.info("Фильтрация лесных массивов и зелени по контуру")
-
-    contour_geometry = contour_gdf.geometry.iloc[0]
-
-    intersecting = forest_gdf[forest_gdf.intersects(contour_geometry)]
-    logger.info(f"Найдено {len(intersecting)} объектов, пересекающих контур")
-
-    filtered = intersecting.copy()
-    filtered['geometry'] = intersecting['geometry'].intersection(contour_geometry)
-
-    # Удаляем пустые геометрии
-    filtered = filtered[~filtered.geometry.is_empty]
-    filtered = filtered[~filtered.geometry.isna()]
-
-    logger.info(f"После обрезки: {len(filtered)} объектов внутри контура")
-    return filtered
-
-
-def generalize_geometries(gdf: gpd.GeoDataFrame,
-                         buffer_size: float = 0.0,
-                         min_area: float = 0.0,
-                         simplify_tolerance: float = 0.0,
-                         smooth_iterations: int = 0) -> gpd.GeoDataFrame:
-    """
-    Обобщает геометрии: объединяет близкие/пересекающиеся полигоны в один,
-    сглаживает рваные границы, удаляет мелкие фрагменты и упрощает контур.
-
-    Алгоритм:
-      1. Объединение всех геометрий в одну (dissolve) — сливает пересекающиеся
-         и касающиеся полигоны в единый Multipolygon.
-      2. Положительный буфер (buffer_size) — заполняет щели между близкими
-         кусками и сглаживает рваные края.
-      3. Отрицательный буфер того же размера — возвращает исходную площадь,
-         сохраняя сглаженную форму (приём buffer-in/buffer-out).
-      4. Удаление полигонов меньше min_area — отсекает мелкий мусор.
-      5. Упрощение (simplify_tolerance) — алгоритм Дугласа-Пекера для
-         уменьшения числа точек.
-      6. Сглаживание Chaikin (smooth_iterations) — дополнительные итерации
-         для получения более гладких кривых.
-
-    Args:
-        gdf: GeoDataFrame с объектами (WGS84)
-        buffer_size: Размер буфера в градусах для объединения/сглаживания
-        min_area: Минимальная площадь полигона в квадратных градусах;
-                  меньшие удаляются
-        simplify_tolerance: Допуск упрощения в градусах (0 — не упрощать)
-        smooth_iterations: Количество итераций сглаживания Chaikin (0 — не сглаживать)
-
-    Returns:
-        GeoDataFrame с обобщёнными геометриями (одна строка на связный кластер)
-    """
-    logger.info(f"Обобщение геометрий: buffer={buffer_size}, "
-                f"min_area={min_area}, simplify={simplify_tolerance}, "
-                f"smooth={smooth_iterations}")
-
-    if gdf.empty:
-        return gdf
-
-    # 1. Объединяем все геометрии в одну
-    from shapely.ops import unary_union
-    merged = unary_union(list(gdf.geometry))
-    logger.info(f"После объединения: {len(merged.geoms) if hasattr(merged, 'geoms') else 1} компонент(ов)")
-
-    # 2-3. Сглаживание буфером: расширить → сжать (buffer-in/buffer-out)
-    if buffer_size > 0:
-        merged = merged.buffer(buffer_size).buffer(-buffer_size)
-        merged = merged.simplify(0)  # убираем возможные артефакты
-
-    # 4. Удаляем мелкие полигоны
-    if min_area > 0:
-        if hasattr(merged, 'geoms'):
-            kept = [g for g in merged.geoms if g.area >= min_area]
-            merged = type(merged)(kept) if kept else merged.__class__()
-        elif merged.area < min_area:
-            merged = merged.__class__()
-
-    # 5. Упрощение контура
-    if simplify_tolerance > 0:
-        merged = merged.simplify(simplify_tolerance, preserve_topology=True)
-
-    # 6. Сглаживание Chaikin (несколько итераций)
-    if smooth_iterations > 0:
-        merged = smooth_geometry_chaikin(merged, iterations=smooth_iterations)
-
-    # Разбиваем обратно на отдельные полигоны для удобства
-    if hasattr(merged, 'geoms'):
-        geometries = [g for g in merged.geoms if not g.is_empty]
-    else:
-        geometries = [merged] if not merged.is_empty else []
-
-    logger.info(f"После обобщения: {len(geometries)} связных кластер(ов)")
-    return gpd.GeoDataFrame({'geometry': geometries}, crs=gdf.crs)
-
-
-def smooth_geometry_chaikin(geometry, iterations=3):
-    """
-    Сглаживает геометрию алгоритмом Chaikin.
-    На каждой итерации каждая вершина заменяется двумя точками,
-    лежащими на 1/4 и 3/4 отрезка между соседними вершинами.
-    Это даёт гладкую кривую, сохраняющую общую форму.
-
-    Args:
-        geometry: Shapely геометрия (Polygon или MultiPolygon)
-        iterations: Количество итераций сглаживания
-
-    Returns:
-        Сглаженная Shapely геометрия
-    """
-    from shapely.geometry import Polygon, MultiPolygon
-
-    def _smooth_ring(ring_coords):
-        """Сглаживает одно кольцо (список координат)."""
-        coords = list(ring_coords)
-        if len(coords) < 4:
-            return coords
-
-        for _ in range(iterations):
-            new_coords = []
-            n = len(coords) - 1  # последняя точка = первой (замкнутое кольцо)
-            for i in range(n):
-                p0 = coords[i]
-                p1 = coords[(i + 1) % n]
-                # Точка на 1/4 отрезка
-                qx = 0.75 * p0[0] + 0.25 * p1[0]
-                qy = 0.75 * p0[1] + 0.25 * p1[1]
-                # Точка на 3/4 отрезка
-                rx = 0.25 * p0[0] + 0.75 * p1[0]
-                ry = 0.25 * p0[1] + 0.75 * p1[1]
-                new_coords.append((qx, qy))
-                new_coords.append((rx, ry))
-            # Замыкаем кольцо
-            new_coords.append(new_coords[0])
-            coords = new_coords
-
-        return coords
-
-    def _smooth_polygon(poly):
-        """Сглаживает один полигон."""
-        exterior = _smooth_ring(poly.exterior.coords)
-        interiors = [_smooth_ring(ring.coords) for ring in poly.interiors]
-        return Polygon(exterior, interiors)
-
-    if hasattr(geometry, 'geoms'):
-        # MultiPolygon
-        smoothed = [_smooth_polygon(g) for g in geometry.geoms if not g.is_empty]
-        return MultiPolygon(smoothed) if smoothed else geometry
-    else:
-        # Polygon
-        return _smooth_polygon(geometry)
 
 
 def visualize_results(contour_gdf: gpd.GeoDataFrame,
@@ -489,7 +249,7 @@ def main():
         forest_gdf = forest_gdf.to_crs(myLib.WGS84)
 
     # 3. Фильтруем по контуру
-    filtered_forest = filter_forest_by_contour(forest_gdf, contour_gdf)
+    filtered_forest = filter_by_contour(forest_gdf, contour_gdf, label="лесных объектов")
 
     # 3.1 Обобщаем геометрии, если задан хотя бы один параметр
     use_generalize = (args.buffer > 0 or args.min_area > 0 or args.simplify > 0 or args.smooth > 0)
