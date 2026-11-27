@@ -78,13 +78,20 @@ def generate(obl_name: str, path_save: str, step_m: int, oblast, water, overlay_
         with myLib.Timer("Height filtering"):
             total_filtered = 0
             total_points = 0
-            
-            # Фильтруем только внутренние точки сетки (area_mesh)
+
+            # Фильтруем контурные точки — чтобы не было ступенек на стыке
+            # контур/сетка (раньше фильтровалась только сетка)
+            for i, points in enumerate(contour):
+                contour[i], stats = myLib.filter_height_points(points, step_m, threshold=0.3)
+                total_filtered += stats['filtered_count']
+                total_points += stats['total_count']
+
+            # Фильтруем внутренние точки сетки (area_mesh)
             for i, points in enumerate(area_mesh):
                 area_mesh[i], stats = myLib.filter_height_points(points, step_m, threshold=0.3)
                 total_filtered += stats['filtered_count']
                 total_points += stats['total_count']
-            
+
             filter_percent = (total_filtered / total_points * 100) if total_points > 0 else 0
             logger.info(f"{'Filtering results':<50} {total_filtered}/{total_points} ({filter_percent:.2f}%)")
 

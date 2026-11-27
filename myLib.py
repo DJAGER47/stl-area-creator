@@ -9,6 +9,7 @@ import time
 
 import geopandas as gpd
 import numpy as np
+import trimesh
 from OSMPythonTools.nominatim import Nominatim
 from OSMPythonTools.overpass import Overpass, overpassQueryBuilder
 from pyproj import Transformer
@@ -327,7 +328,12 @@ def make_mesh(contour, step_m):
 
 
 def filter_mesh(contour, mesh_points):
-    """Фильтрует точки сетки, оставляя только те, что внутри контура (векторизованно)"""
+    """Фильтрует точки сетки, оставляя те, что внутри или на границе контура.
+
+    Использует contains_xy на буферизованном полигоне (polygon.buffer(tol)) —
+    включает точки, лежащие ровно на границе, чтобы край триангуляции доходил
+    до контура и не было щели.
+    """
     try:
         from shapely import contains_xy
     except ImportError:
@@ -339,19 +345,25 @@ def filter_mesh(contour, mesh_points):
                 mesh_inside.append(gpd.GeoDataFrame({'geometry': []}))
                 continue
             coords = np.array([(p.x, p.y) for p in mesh_points[i]])
+            # Небольшой буфер включает граничные точки (covers-семантика)
+            poly_buf = polygon.buffer(1e-6)
             if contains_xy is not None:
-                mask = contains_xy(polygon, coords[:, 0], coords[:, 1])
+                mask = contains_xy(poly_buf, coords[:, 0], coords[:, 1])
             else:
-                mask = np.array([polygon.contains(Point(c)) for c in coords])
+                mask = np.array([poly_buf.contains(Point(c)) for c in coords])
             inside_points = [Point(x, y) for x, y in coords[mask]]
             mesh_inside.append(gpd.GeoDataFrame({'geometry': inside_points}))
     return mesh_inside
 
 
 def area_stl(contour, my_mesh):
-    """Создает поверхность области (векторизованно через trimesh)"""
+    """Создает поверхность области (векторизованно через trimesh).
+
+    Использует contains_xy на буферизованном полигоне — включает треугольники,
+    чей центроид лежит на границе, чтобы край поверхности доходил до контура.
+    """
     with Timer("Area STL generation"):
-        polygon = Polygon(contour)
+        polygon = Polygon(contour).buffer(1e-6)
         # Delaunay по my_mesh[:, :2], фильтр треугольников по polygon
         tri_area = Delaunay(my_mesh[:, :2])
         # Векторизованная фильтрация: центроиды треугольников внутри полигона
@@ -399,10 +411,130 @@ def bottom_stl(contour_zero):
         return mesh_utils.vertices_faces_to_trimesh(contour_zero, valid_faces)
 
 
+def _dedup_vertices_xy(points_xy, tol=1e-7):
+    """Дедуплицирует 2D-точки (N,2) по координатам XY с точностью tol.
+    Возвращает (unique_points, inverse_index) — inverse_index[i] даёт индекс
+    уникальной точки, соответствующей исходной точке i."""
+    keys = np.round(points_xy / tol).astype(np.int64)
+    # Кодируем пару (x,y) в одно int64-ключ для уникальности
+    keys_encoded = keys[:, 0].astype(np.int64) * np.int64(2_000_000_001) + keys[:, 1].astype(np.int64)
+    _, inverse, counts = np.unique(keys_encoded, return_inverse=True, return_counts=True)
+    unique_idx = np.empty(len(np.unique(keys_encoded)), dtype=np.int64)
+    # Первый раз встречающийся индекс для каждого уникального ключа
+    seen = {}
+    for i, k in enumerate(keys_encoded):
+        if k not in seen:
+            seen[k] = i
+    unique_points = points_xy[np.array(list(seen.values()))]
+    return unique_points, inverse
+
+
+def build_volume_from_contour_mesh(contour_top, mesh_top, contour_zero,
+                                   overlay_distance_mm=None):
+    """Строит замкнутый объёмный меш на едином наборе вершин (контур + сетка).
+
+    Решает главную причину разрывов: верх, низ и стенки используют общие
+    вершины, а триангуляция верхней поверхности включает точки контура,
+    поэтому край поверхности доходит до границы, по которой строятся стенки.
+
+    Args:
+        contour_top: np.ndarray (N_c, 3) — контурные точки верхней поверхности (масштабированные)
+        mesh_top: np.ndarray (N_m, 3) — точки сетки верхней поверхности (масштабированные)
+        contour_zero: np.ndarray (N_c, 3) — контурные точки нижней поверхности (масштабированные)
+        overlay_distance_mm: если задано, нижняя поверхность = верхняя - offset (по Z)
+
+    Returns:
+        trimesh.Trimesh — замкнутый объёмный меш (верх + низ + стенки)
+    """
+    with Timer("Volume mesh generation"):
+        # 1. Объединяем контур + сетка в единый массив вершин (XY)
+        all_xy = np.vstack([contour_top[:, :2], mesh_top[:, :2]])
+        all_z_top = np.concatenate([contour_top[:, 2], mesh_top[:, 2]])
+
+        # 2. Дедупликация по XY (контурные точки могут совпадать с сеточными)
+        unique_xy, inverse = _dedup_vertices_xy(all_xy)
+        # Агрегируем Z по уникальным вершинам (берём первую встреченную)
+        n_unique = len(unique_xy)
+        z_top_unique = np.empty(n_unique, dtype=np.float64)
+        seen_z = {}
+        for i, inv in enumerate(inverse):
+            if inv not in seen_z:
+                seen_z[inv] = all_z_top[i]
+        for inv in seen_z:
+            z_top_unique[inv] = seen_z[inv]
+
+        # 3. Триангуляция Delaunay по объединённым уникальным XY
+        # Буфер 1e-6 включает граничные точки (covers-семантика через contains_xy)
+        polygon = Polygon(contour_top[:, :2]).buffer(1e-6)
+        tri = Delaunay(unique_xy)
+        centroids = unique_xy[tri.simplices].mean(axis=1)
+        try:
+            from shapely import contains_xy
+            mask = contains_xy(polygon, centroids[:, 0], centroids[:, 1])
+        except ImportError:
+            mask = np.array([polygon.contains(Point(c)) for c in centroids])
+        valid_faces = tri.simplices[mask]
+
+        if len(valid_faces) == 0:
+            logger.warning("No valid faces after triangulation — empty mesh")
+            return trimesh.Trimesh()
+
+        # 4. Нижние высоты
+        if overlay_distance_mm is not None:
+            z_bottom_unique = np.maximum(z_top_unique - overlay_distance_mm, 0.0)
+        else:
+            # contour_zero соответствует контурным точкам; для сеточных —
+            # берём их же высоту как плоское дно не имеет смысла,
+            # поэтому дно = минимальная высота верха (плоское основание)
+            z_bottom_unique = np.full(n_unique, z_top_unique.min(), dtype=np.float64)
+            # Для контурных вершин берём высоту из contour_zero
+            # Сопоставляем contour_zero XY с unique_xy
+            cz_xy = contour_zero[:, :2]
+            _, cz_inv = _dedup_vertices_xy(np.vstack([unique_xy, cz_xy]))
+            # Индексы contour_zero в unique_xy (после дедупликации)
+            cz_indices = cz_inv[n_unique:]
+            z_bottom_unique[cz_indices] = contour_zero[:, 2]
+
+        # 5. Строим замкнутый объёмный меш на общих вершинах
+        mesh = mesh_utils.build_volume_mesh(
+            top_xy=unique_xy,
+            top_z=z_top_unique,
+            bottom_z=z_bottom_unique,
+            faces=valid_faces,
+        )
+        return mesh
+
+
 def combined_stl(area, wall, bottom):
     """Объединяет несколько STL мешей в один (через trimesh)"""
     with Timer("STL combination"):
         return mesh_utils.combine_meshes([area, wall, bottom])
+
+
+def _log_mesh_validation(mesh, part_idx=None):
+    """Логирует валидность меша: watertight, winding, количество boundary-рёбер."""
+    try:
+        n_verts = len(mesh.vertices)
+        n_faces = len(mesh.faces)
+        watertight = bool(mesh.is_watertight)
+        winding = bool(mesh.is_winding_consistent)
+        # Количество открытых рёбер (принадлежащих ровно одному треугольнику)
+        edges = mesh.edges_sorted
+        if len(edges) > 0:
+            _, counts = np.unique(edges, axis=0, return_counts=True)
+            boundary_count = int(np.sum(counts == 1))
+        else:
+            boundary_count = 0
+        tag = f"part {part_idx+1}" if part_idx is not None else "mesh"
+        logger.info(f"{'Mesh validation [' + tag + ']':<50} "
+                    f"verts={n_verts} faces={n_faces} "
+                    f"watertight={watertight} winding={winding} "
+                    f"boundary_edges={boundary_count}")
+        if not watertight and boundary_count > 0:
+            logger.warning(f"Mesh [{tag}] has {boundary_count} open edges — "
+                           f"possible gaps/holes remain")
+    except Exception as e:
+        logger.warning(f"Mesh validation failed: {e}")
 
 
 def vertices_faces_to_mesh(vertices, faces):
@@ -422,9 +554,8 @@ def make_stl_obl(utm_contour, utm_mesh, utm_contour_zero, overlay_distance=None)
         overlay_distance: Если задано, нижняя поверхность копирует верхнюю и смещается вниз на это расстояние (в метрах)
     """
     list_stl = []
-    if overlay_distance is not None:
-        offset_mm = overlay_distance * SCALE
-        
+    offset_mm = overlay_distance * SCALE if overlay_distance is not None else None
+
     count_stl = len(utm_contour)
     with Timer("Full STL generation"):
         for i in range(count_stl):
@@ -448,15 +579,32 @@ def make_stl_obl(utm_contour, utm_mesh, utm_contour_zero, overlay_distance=None)
                 logger.info(f"Height range: {min_h:.2f}mm - {max_h:.2f}mm | "
                             f"Difference: {max_h - min_h:.2f}mm")
 
-                area = area_stl(contour_scaled, area_scaled)
-                wall = wall_stl(contour_scaled, contour_zero_scaled)
+                # Единый замкнутый объёмный меш на общих вершинах (контур + сетка).
+                # Решает проблему разрывов: верх, низ и стенки используют общие
+                # вершины, а триангуляция включает точки контура.
+                mesh = build_volume_from_contour_mesh(
+                    contour_top=contour_scaled,
+                    mesh_top=area_scaled,
+                    contour_zero=contour_zero_scaled,
+                    overlay_distance_mm=offset_mm,
+                )
 
-                if overlay_distance is not None:
-                    bottom = area.copy()
-                    bottom.vertices[:, 2] -= offset_mm  # Смещаем все вершины вниз
-                    bottom.vertices[:, 2] = np.maximum(bottom.vertices[:, 2], 0)  # Не опускаемся ниже z=0
-                else:
-                    bottom = bottom_stl(contour_zero_scaled)
+                # Сливаем дублирующиеся вершины и закрываем рёбра
+                if len(mesh.vertices) > 0:
+                    # process() сливает дублирующиеся вершины и удаляет
+                    # вырожденные грани; merge_vertices() — дополнительная
+                    # дедупликация для гарантии замкнутости рёбер
+                    mesh = mesh.process()
+                    mesh.merge_vertices()
+                    # fix_normals() делает направление нормалей согласованным
+                    # (все наружу) — важно для печати и визуализации.
+                    # Опционально: требует networkx, если нет — пропускаем
+                    # (слайсеры 3D-печати сами переворачивают нормали).
+                    try:
+                        mesh.fix_normals()
+                    except Exception as e:
+                        logger.info(f"fix_normals skipped: {e}")
+                    _log_mesh_validation(mesh, part_idx=i)
 
-                list_stl.append(combined_stl(area, wall, bottom))
+                list_stl.append(mesh)
     return list_stl
